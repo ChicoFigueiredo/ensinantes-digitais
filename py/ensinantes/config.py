@@ -34,6 +34,11 @@ WHISPER_COMPUTE = os.environ.get("ED_WHISPER_COMPUTE", "float16")
 WHISPER_BATCH = int(os.environ.get("ED_WHISPER_BATCH", "16"))
 WHISPER_IDIOMA = "pt"
 WHISPER_BEAM = 5
+# IA Hub (cerebro): com ED_WHISPER_URL (o miolo, porta 8010) e ED_HUB_KEY a
+# transcrição vai ao Hub em vez da GPU local. Vazio = faster-whisper local.
+WHISPER_URL = os.environ.get("ED_WHISPER_URL", "").rstrip("/")
+WHISPER_HUB_MODELO = os.environ.get("ED_WHISPER_HUB_MODELO", "transcricao")
+HUB_KEY = os.environ.get("ED_HUB_KEY", "")
 
 PASTA_ANTIGAS = "_transcricoes.antigas"
 

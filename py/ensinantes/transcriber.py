@@ -11,9 +11,15 @@ inteira, não legendas — misturar as duas coisas perderia as duas.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import subprocess
+import tempfile
+import urllib.request
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import config, db
 
@@ -23,12 +29,74 @@ _LINHA_METADADO_VTT = re.compile(r"^(WEBVTT|X-TIMESTAMP-MAP|NOTE)\b", re.IGNOREC
 
 def _carregar_modelo():
     """Importado em tempo de uso: sem o extra `gpu` isto falha, e falhar aqui é
-    melhor do que impedir o resto do worker de rodar."""
+    melhor do que impedir o resto do worker de rodar. Com `ED_WHISPER_URL`, devolve
+    o pipeline do IA Hub, que não precisa de GPU aqui."""
+    if config.WHISPER_URL:
+        return PipelineHub()
     from faster_whisper import BatchedInferencePipeline, WhisperModel
 
     modelo = WhisperModel(
         config.WHISPER_MODELO, device="cuda", compute_type=config.WHISPER_COMPUTE)
     return BatchedInferencePipeline(model=modelo)
+
+
+PARTE_S = 900  # 15 min de mp3 mono a 48 kbps: ~5,4 MB, abaixo dos 25 MB do Hub
+# O Hub não tem o vad_filter do faster-whisper: trecho que o próprio Whisper marca
+# como provável silêncio sai, para não repetir a alucinação da vinheta silenciosa.
+SEM_FALA = 0.6
+
+
+def _multipart(campos: dict[str, str], arquivo: Path) -> tuple[bytes, str]:
+    limite = uuid.uuid4().hex
+    partes = []
+    for k, v in campos.items():
+        partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'
+                      f"{v}\r\n".encode())
+    partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="file"; '
+                  f'filename="{arquivo.name}"\r\nContent-Type: audio/mpeg\r\n\r\n'.encode())
+    partes.append(arquivo.read_bytes())
+    partes.append(f"\r\n--{limite}--\r\n".encode())
+    return b"".join(partes), f"multipart/form-data; boundary={limite}"
+
+
+def _duracao(arquivo: Path) -> float:
+    saida = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json",
+         str(arquivo)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    return float(json.loads(saida)["format"]["duration"])
+
+
+class PipelineHub:
+    """O mesmo `transcribe()` do faster-whisper, feito pelo IA Hub."""
+
+    def transcribe(self, caminho: str, language: str | None = None, **_):
+        with tempfile.TemporaryDirectory(prefix="ed-hub-") as tmp:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", caminho, "-vn", "-ac", "1",
+                 "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "48k", "-f", "segment",
+                 "-segment_time", str(PARTE_S), f"{tmp}/parte%04d.mp3"],
+                check=True,
+            )
+            trechos, inicio = [], 0.0
+            for parte in sorted(Path(tmp).glob("parte*.mp3")):
+                campos = {"model": config.WHISPER_HUB_MODELO, "response_format": "verbose_json"}
+                if language:
+                    campos["language"] = language
+                corpo, tipo = _multipart(campos, parte)
+                pedido = urllib.request.Request(
+                    f"{config.WHISPER_URL}/v1/audio/transcriptions", data=corpo, method="POST",
+                    headers={"Authorization": f"Bearer {config.HUB_KEY}", "Content-Type": tipo})
+                with urllib.request.urlopen(pedido, timeout=3600) as r:  # noqa: S310
+                    resposta = json.load(r)
+                for s in resposta.get("segments") or []:
+                    if (s.get("no_speech_prob") or 0) > SEM_FALA or not s["text"].strip():
+                        continue
+                    trechos.append(SimpleNamespace(
+                        text=s["text"], start=inicio + s["start"], end=inicio + s["end"]))
+                inicio += _duracao(parte)
+            return trechos, None
 
 
 def hms(segundos: float, virgula: bool = True) -> str:
